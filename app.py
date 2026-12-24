@@ -16,17 +16,41 @@ if not (EMAIL and PASSWORD):
     print("ℹ️ 未配置 EMAIL 和 PASSWORD,脚本终止。")
     sys.exit(1)
 
+# 截图目录（workflow 会把它作为 artifact 上传）
+SHOT_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "screenshots")
+os.makedirs(SHOT_DIR, exist_ok=True)
+
+def save_shot(sb, name="failure"):
+    """保存当前页面截图到 screenshots/，返回路径；失败不抛异常。"""
+    try:
+        path = os.path.join(SHOT_DIR, f"{time.strftime('%Y%m%d-%H%M%S')}_{name}.png")
+        sb.save_screenshot(path)
+        print(f"📸 已保存截图: {path}")
+        return path
+    except Exception as e:
+        print(f"⚠️ 截图失败: {type(e).__name__}: {e}")
+        return None
+
 # 发送tg通知
 def send_telegram_message(message: str):
     if not TG_BOT_TOKEN or not TG_CHAT_ID:
         print("⚠️ Telegram 未配置，跳过通知")
         return
     url = f"https://api.telegram.org/bot{TG_BOT_TOKEN}/sendMessage"
-    try:
-        requests.post(url, json={"chat_id": TG_CHAT_ID, "text": message}, timeout=10)
-        print("✅ Telegram 通知已发送")
-    except Exception as e:
-        print(f"❌ Telegram 发送失败: {e}")
+    for attempt in range(2):
+        try:
+            r = requests.post(
+                url,
+                json={"chat_id": TG_CHAT_ID, "text": message, "disable_web_page_preview": True},
+                timeout=15,
+            )
+            if r.ok and r.json().get("ok"):
+                print("✅ Telegram 通知已发送")
+                return
+            print(f"⚠️ Telegram 返回异常({r.status_code}): {r.text[:150]}")
+        except Exception as e:
+            print(f"❌ Telegram 发送失败: {e}")
+        time.sleep(2)
 
 # 通知格式
 def format_notification(status: str, extra: str = "", error: str = "", expiry_date: str = "") -> str:
@@ -55,6 +79,13 @@ def format_notification(status: str, extra: str = "", error: str = "", expiry_da
         lines.append(f"⚠️ 错误信息: {error}")
     lines.append(f"⏱️ 登录时间: {now}")
     return "\n".join(lines)
+
+# 统一失败处理：保存截图 + 发送通知 + 以非零退出码结束（Actions 会变红并上传 artifact）
+def fail(sb, status: str, error: str, expiry_date: str = ""):
+    save_shot(sb, "failure")
+    send_telegram_message(format_notification(status, error=error, expiry_date=expiry_date))
+    print(f"❌ 失败退出(exit 1): {status} / {error}")
+    sys.exit(1)
 
 # ---------- 基础工具 ----------
 def js(sb, script, default=None, errors=None):
@@ -392,7 +423,7 @@ def main():
                             sb.sleep(4)
                         except Exception as e:
                             print(f"⚠️ 兜底点击失败: {e}")
-                        # sb.save_screenshot("turnstile_failed.png")
+                        save_shot(sb, "turnstile_failed")
                 else:
                     print("ℹ️ 未检测到 Turnstile")
                 sb.sleep(1)
@@ -416,8 +447,7 @@ def main():
                     print(f"❌ Password 登录过程异常: {type(e).__name__}: {str(e)[:150]}")
 
         if not login_ok:
-            send_telegram_message(format_notification("❌ 登录失败", error="Password 登录失败"))
-            return
+            fail(sb, "❌ 登录失败", "Password 登录失败（Turnstile 未通过或账号密码错误）")
 
         # 提取当前到期日期
         sb.sleep(3)
@@ -466,8 +496,7 @@ def main():
                 sb.sleep(15)  # 等待模态框加载，可能因网络因素加载慢
             except Exception as e:
                 print(f"❌ 点击外部按钮失败: {e}")
-                send_telegram_message(format_notification("❌ 续期失败", error="点击外部续期按钮出错"))
-                return
+                fail(sb, "❌ 续期失败", f"点击外部续期按钮出错: {e}")
 
             # 处理弹窗中的 Turnstile
             turnstile_passed = True  # 未检测到 Turnstile 时视为无需验证
@@ -481,14 +510,13 @@ def main():
                         turnstile_passed = bool(turnstile_token(sb))
                     except Exception as e:
                         print(f"⚠️ 兜底点击失败: {e}")
-                    # sb.save_screenshot("turnstile_failed.png")
+                    save_shot(sb, "turnstile_failed")
             else:
                 print("ℹ️ 未检测到 Turnstile")
 
             if not turnstile_passed:
                 print("❌ Turnstile 验证最终未通过，脚本退出")
-                send_telegram_message(format_notification("❌ 续期失败", error="Turnstile 验证未通过"))
-                return
+                fail(sb, "❌ 续期失败", "续期弹窗的 Turnstile 验证未通过")
 
             # 点击续期按钮
             print("⏳ 等待续期按钮可用并点击...")
@@ -540,12 +568,11 @@ def main():
                     )
                 else:
                     print("⚠️ 续期结果未知，到期日期未变化，请手动检查")
-                    send_telegram_message(
-                        format_notification(
-                            "⚠️ 续期可能未成功",
-                            extra="请登录后台检查",
-                            expiry_date=current_expiry or "（未获取到）"
-                        )
+                    fail(
+                        sb,
+                        "⚠️ 续期可能未成功",
+                        "到期日期未变化，请登录后台检查",
+                        expiry_date=current_expiry or "（未获取到）",
                     )
 
         else:

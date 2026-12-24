@@ -2,7 +2,9 @@ name: Auto Renew Bot-hosting
 
 on:
   schedule:
-    - cron: '00 22 */2 * *' # 每天UTC 1点 (北京时间9点, 一般都会推迟),自行根据服务到期时间调整
+    # 每 2 天 1 次：UTC 22:00 = 北京时间次日 06:00（GitHub 定时任务通常会推迟数小时，属正常）
+    # 如需每天执行，改成 '00 22 * * *'；如需北京时间 09:00，改成 '00 01 * * *'
+    - cron: '00 22 */2 * *'
   workflow_dispatch:
 
 jobs:
@@ -42,6 +44,15 @@ jobs:
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
         run: |
           xvfb-run --auto-servernum python3 app.py
+
+      - name: 📸 上传失败截图
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: error-screenshots
+          path: screenshots/
+          if-no-files-found: ignore
+          retention-days: 7
 
       - name: 🧽 清理进程和临时文件
         if: always()
