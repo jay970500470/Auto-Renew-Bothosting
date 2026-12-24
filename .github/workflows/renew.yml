@@ -36,6 +36,15 @@ jobs:
         run: |
           bash <(wget -qO- https://main.ssss.nyc.mn/setup_proxy.sh)
 
+      # 在多次运行之间保留浏览器 Cookie，登录态有效时直接跳过登录与 Turnstile
+      - name: 🗂️ 恢复登录 Cookie 缓存
+        uses: actions/cache@v4
+        with:
+          path: cookies
+          key: bh-cookies-${{ github.run_id }}
+          restore-keys: |
+            bh-cookies-
+
       - name: 🚀 运行续期脚本
         env:
           EMAIL: ${{ secrets.EMAIL }}

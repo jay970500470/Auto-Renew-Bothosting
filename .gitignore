@@ -5,3 +5,5 @@ __pycache__/
 
 # 运行时生成的失败截图（由 Actions artifact 上传，不提交进仓库）
 screenshots/
+
+cookies/

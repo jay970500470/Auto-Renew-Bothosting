@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 
-import os, re, sys, time, random, requests, subprocess,ctypes
+import os, re, sys, time, random, json, requests, subprocess, ctypes
 from seleniumbase import SB
 
 # 环境变量配置(可以直接私库在双引号里填写)
@@ -30,6 +30,72 @@ def save_shot(sb, name="failure"):
     except Exception as e:
         print(f"⚠️ 截图失败: {type(e).__name__}: {e}")
         return None
+
+# Cookie 缓存：Actions 里由 actions/cache 在多次运行之间保留 cookies/ 目录
+COOKIE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "cookies", "state.json")
+COOKIE_B64 = os.environ.get("COOKIE_B64") or ""
+
+def ensure_cookie_from_env():
+    """首次运行且无缓存时，从 COOKIE_B64 secret（base64 的 state.json）恢复初始 Cookie。"""
+    if os.path.exists(COOKIE_FILE) or not COOKIE_B64:
+        return
+    try:
+        import base64
+        raw = base64.b64decode(COOKIE_B64.encode()).decode("utf-8")
+        json.loads(raw)  # 校验 JSON 合法
+        os.makedirs(os.path.dirname(COOKIE_FILE), exist_ok=True)
+        with open(COOKIE_FILE, "w", encoding="utf-8") as f:
+            f.write(raw)
+        print("🍪 已从 COOKIE_B64 secret 恢复初始 Cookie")
+    except Exception as e:
+        print(f"⚠️ COOKIE_B64 解析失败: {type(e).__name__}: {e}")
+
+def load_cookies(sb) -> int:
+    """把历史 Cookie 注入浏览器，返回成功注入条数；无缓存返回 0。"""
+    try:
+        ensure_cookie_from_env()
+        if not os.path.exists(COOKIE_FILE):
+            print("🍪 未找到历史 Cookie 缓存，跳过复用")
+            return 0
+        with open(COOKIE_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        cookies = data.get("cookies") or []
+        if not cookies:
+            return 0
+        sb.open(BASE_URL)  # 必须先在目标域下才能 add_cookie
+        sb.wait_for_ready_state_complete()
+        ok = 0
+        fields = ("name", "value", "domain", "path", "expiry", "secure", "httpOnly", "sameSite")
+        for c in cookies:
+            ck = {k: c[k] for k in fields if isinstance(c, dict) and k in c and c[k] is not None}
+            if ck.get("sameSite") not in (None, "Lax", "Strict", "None"):
+                ck.pop("sameSite", None)
+            try:
+                sb.driver.add_cookie(ck)
+                ok += 1
+            except Exception:
+                pass
+        print(f"🍪 已注入历史 Cookie: {ok}/{len(cookies)} 条（保存于 {data.get('saved_at_human', '未知')}）")
+        return ok
+    except Exception as e:
+        print(f"⚠️ 读取/注入 Cookie 失败: {type(e).__name__}: {e}")
+        return 0
+
+def save_cookies(sb):
+    """把当前浏览器 Cookie 落盘，供下次运行复用（失败不影响主流程）。"""
+    try:
+        cookies = sb.get_cookies() or []
+        os.makedirs(os.path.dirname(COOKIE_FILE), exist_ok=True)
+        payload = {
+            "saved_at": int(time.time()),
+            "saved_at_human": time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(time.time() + 8 * 3600)),
+            "cookies": cookies,
+        }
+        with open(COOKIE_FILE, "w", encoding="utf-8") as f:
+            json.dump(payload, f, ensure_ascii=False)
+        print(f"🍪 已保存 {len(cookies)} 条 Cookie 到 {COOKIE_FILE}")
+    except Exception as e:
+        print(f"⚠️ 保存 Cookie 失败: {type(e).__name__}: {e}")
 
 # 发送tg通知
 def send_telegram_message(message: str):
@@ -402,52 +468,69 @@ def main():
         if EMAIL and PASSWORD:
             print("🚀 启动浏览器...")
             try:
-                print(f"🌐 访问 {BASE_URL}/login")
-                sb.open(f"{BASE_URL}/login")
-                sb.wait_for_ready_state_complete()
-                sb.sleep(3)
-                sb.click('button[type="submit"]') # 点击 Continue with email 按钮
-                sb.sleep(12)  # 等待页面加载
-                print(f"📧 填写邮箱...")
-                sb.input('input[type="email"]', EMAIL)
-                sb.sleep(1)
-                print(f"🔑 填写密码...")
-                sb.input('input[type="password"]', PASSWORD)
-                sb.sleep(3)
+                # 1) 先尝试复用历史 Cookie：命中就完全跳过登录与 Turnstile
+                if load_cookies(sb) > 0:
+                    print(f"🌐 校验登录态: {BASE_URL}/dash/billings")
+                    sb.open(f"{BASE_URL}/dash/billings")
+                    sb.wait_for_ready_state_complete()
+                    sb.sleep(3)
+                    pre_url = sb.get_current_url()
+                    print(f"📝 登录态校验URL: {pre_url}")
+                    if "/dash/billings" in pre_url and "/login" not in pre_url and "error=" not in pre_url:
+                        login_ok = True
+                        print("✅ 复用历史 Cookie 登录成功，已跳过登录与 Turnstile")
 
-                if wait_turnstile_present(sb):
-                    if not handle_turnstile(sb):
-                        print("❌ 登录界面的 Turnstile 验证失败，尝试兜底点击...")
-                        try:
-                            sb.cdp.click_captcha()  # 再次尝试点击 Turnstile 验证
-                            sb.sleep(4)
-                        except Exception as e:
-                            print(f"⚠️ 兜底点击失败: {e}")
-                        save_shot(sb, "turnstile_failed")
-                else:
-                    print("ℹ️ 未检测到 Turnstile")
-                sb.sleep(1)
-                sb.click('button[type="submit"]') # 点击登录按钮
-                print("🖱️ 提交登录按钮")
-                sb.sleep(6)  # 等待页面加载
-                sb.wait_for_ready_state_complete()
-                sb.open(f"{BASE_URL}/dash/billings")
-                sb.wait_for_ready_state_complete()
-                sb.sleep(3)
-                current_url = sb.get_current_url()
-                current_title = sb.get_title()
-                print(f"📝 当前URL: {current_url}, Title: {current_title}")
+                # 2) Cookie 不存在或已失效，走完整账号密码登录（会消耗一次 Turnstile）
+                if not login_ok:
+                    print(f"🌐 访问 {BASE_URL}/login")
+                    sb.open(f"{BASE_URL}/login")
+                    sb.wait_for_ready_state_complete()
+                    sb.sleep(3)
+                    sb.click('button[type="submit"]') # 点击 Continue with email 按钮
+                    sb.sleep(12)  # 等待页面加载
+                    print(f"📧 填写邮箱...")
+                    sb.input('input[type="email"]', EMAIL)
+                    sb.sleep(1)
+                    print(f"🔑 填写密码...")
+                    sb.input('input[type="password"]', PASSWORD)
+                    sb.sleep(3)
 
-                if "/dash/billings" in current_url and "/login" not in current_url and "error=" not in current_url:
-                    login_ok = True
-                    print("✅ Password 登录成功,当前已到达账单页")
-                else:
-                    print(f"❌ Password 登录后仍未到达账单页，当前URL: {current_url}")
+                    if wait_turnstile_present(sb):
+                        if not handle_turnstile(sb):
+                            print("❌ 登录界面的 Turnstile 验证失败，尝试兜底点击...")
+                            try:
+                                sb.cdp.click_captcha()  # 再次尝试点击 Turnstile 验证
+                                sb.sleep(4)
+                            except Exception as e:
+                                print(f"⚠️ 兜底点击失败: {e}")
+                            save_shot(sb, "turnstile_failed")
+                    else:
+                        print("ℹ️ 未检测到 Turnstile")
+                    sb.sleep(1)
+                    sb.click('button[type="submit"]') # 点击登录按钮
+                    print("🖱️ 提交登录按钮")
+                    sb.sleep(6)  # 等待页面加载
+                    sb.wait_for_ready_state_complete()
+                    sb.open(f"{BASE_URL}/dash/billings")
+                    sb.wait_for_ready_state_complete()
+                    sb.sleep(3)
+                    current_url = sb.get_current_url()
+                    current_title = sb.get_title()
+                    print(f"📝 当前URL: {current_url}, Title: {current_title}")
+
+                    if "/dash/billings" in current_url and "/login" not in current_url and "error=" not in current_url:
+                        login_ok = True
+                        print("✅ Password 登录成功,当前已到达账单页")
+                    else:
+                        print(f"❌ Password 登录后仍未到达账单页，当前URL: {current_url}")
             except Exception as e:
-                    print(f"❌ Password 登录过程异常: {type(e).__name__}: {str(e)[:150]}")
+                print(f"❌ Password 登录过程异常: {type(e).__name__}: {str(e)[:150]}")
 
         if not login_ok:
             fail(sb, "❌ 登录失败", "Password 登录失败（Turnstile 未通过或账号密码错误）")
+
+        # 登录态有效，刷新 Cookie 缓存（滚动有效期）
+        save_cookies(sb)
 
         # 提取当前到期日期
         sb.sleep(3)
