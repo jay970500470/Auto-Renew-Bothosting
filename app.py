@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 
-import os, re, sys, time, random, json, requests, subprocess, ctypes
+import os, re, sys, time, random, json, requests, subprocess, ctypes, base64, hmac, hashlib, struct
 from seleniumbase import SB
 
 # 环境变量配置(可以直接私库在双引号里填写)
@@ -9,11 +9,16 @@ EMAIL         = os.environ.get("EMAIL") or ""           # 邮箱必填，登录�
 PASSWORD      = os.environ.get("PASSWORD") or ""        # 主用密码登录方式, 失败时才使用,必须填写
 TG_CHAT_ID    = os.environ.get("TG_CHAT_ID") or ""      # TG chat id,不填写不通知，需和bot token一起填写生效
 TG_BOT_TOKEN  = os.environ.get("TG_BOT_TOKEN") or ""    # TG bot token 
+TOTP_SECRET   = os.environ.get("TOTP_SECRET") or ""     # 2FA 的 TOTP 密钥（Base32，可选）
+TWO_FACTOR_CODE = os.environ.get("TWO_FACTOR_CODE") or ""  # 备用码（一次性，可选）
+BACKUP_CODES_FILE = os.environ.get("BACKUP_CODES_FILE") or ""  # 备用码文件（每行一个 xxxx-xxxx）
+BACKUP_CODES_USED_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "backup_codes_used.txt")
 
 BASE_URL = "https://bot-hosting.net"
 
-if not (EMAIL and PASSWORD):
-    print("ℹ️ 未配置 EMAIL 和 PASSWORD,脚本终止。")
+_EARLY_COOKIE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "cookies", "state.json")
+if not (EMAIL and PASSWORD) and not os.path.exists(_EARLY_COOKIE) and not (os.environ.get("COOKIE_B64") or ""):
+    print("ℹ️ 未配置 EMAIL/PASSWORD，且无 Cookie 缓存，脚本终止。")
     sys.exit(1)
 
 # 截图目录（workflow 会把它作为 artifact 上传）
@@ -30,6 +35,106 @@ def save_shot(sb, name="failure"):
     except Exception as e:
         print(f"⚠️ 截图失败: {type(e).__name__}: {e}")
         return None
+
+def generate_totp(secret, digits=6, period=30, timestamp=None):
+    """按 RFC 6238 生成 TOTP 6 位验证码。"""
+    s = (secret or "").strip().replace(" ", "").upper()
+    s += "=" * ((-len(s)) % 8)
+    key = base64.b32decode(s, casefold=True)
+    counter = int((time.time() if timestamp is None else timestamp) // period)
+    digest = hmac.new(key, struct.pack(">Q", counter), hashlib.sha1).digest()
+    offset = digest[-1] & 0x0F
+    code = (struct.unpack(">I", digest[offset:offset + 4])[0] & 0x7FFFFFFF) % (10 ** digits)
+    return str(code).zfill(digits)
+
+def handle_two_factor(sb):
+    """处理登录后的两步验证页面（/login/2fa）。"""
+    if "/login/2fa" not in sb.get_current_url():
+        return False
+    print("🔐 检测到两步验证页面")
+    if TOTP_SECRET:
+        try:
+            code = generate_totp(TOTP_SECRET)
+            print("🔑 使用 TOTP 验证码")
+            return _submit_two_factor_code(sb, code, None)
+        except Exception as e:
+            print(f"⚠️ TOTP 验证码生成失败: {type(e).__name__}: {e}")
+
+    # 收集备用码：文件（每行一个 xxxx-xxxx）+ 环境变量（逗号/换行分隔）
+    codes = []
+    if BACKUP_CODES_FILE and os.path.exists(BACKUP_CODES_FILE):
+        try:
+            text = open(BACKUP_CODES_FILE, "r", encoding="utf-8", errors="ignore").read()
+            codes += re.findall(r"[A-Za-z0-9]{4}-[A-Za-z0-9]{4}", text)
+        except Exception as e:
+            print(f"⚠️ 读取备用码文件失败: {type(e).__name__}: {e}")
+    if TWO_FACTOR_CODE:
+        codes += re.findall(r"[A-Za-z0-9]{4}-[A-Za-z0-9]{4}", TWO_FACTOR_CODE)
+
+    used = set()
+    try:
+        if os.path.exists(BACKUP_CODES_USED_FILE):
+            used = set(x.strip().lower() for x in open(BACKUP_CODES_USED_FILE, encoding="utf-8", errors="ignore") if x.strip())
+    except Exception:
+        pass
+    seen = set()
+    codes = [c for c in codes if not (c.lower() in used or c.lower() in seen or seen.add(c.lower()))]
+
+    if not codes:
+        print("⚠️ 需要两步验证，但未配置 TOTP_SECRET、TWO_FACTOR_CODE 或可用备用码文件")
+        return False
+    print(f"🔑 使用备用码，剩余候选 {len(codes)} 个")
+    try:
+        if sb.is_element_present('button:contains("Use a backup code")'):
+            sb.click('button:contains("Use a backup code")')
+            sb.sleep(2)
+    except Exception as e:
+        print(f"⚠️ 切换备用码模式失败: {e}")
+
+    for idx, code in enumerate(codes, 1):
+        ok = _submit_two_factor_code(sb, code, BACKUP_CODES_USED_FILE)
+        if ok:
+            print(f"✅ 备用码 #{idx} 验证通过")
+            return True
+        try:
+            text = sb.get_page_text()
+        except Exception:
+            text = ""
+        if re.search(r"too many|rate.?limit|try again later", text, re.I):
+            print("⚠️ 触发频率限制，停止继续尝试")
+            break
+        print(f"❌ 备用码 #{idx} 未通过，尝试下一个")
+    return False
+
+def _submit_two_factor_code(sb, code, used_file):
+    """提交一个 2FA 验证码；成功时把备用码记入已用文件。"""
+    try:
+        if sb.is_element_present('#tf-code'):
+            sb.input('#tf-code', code)
+        else:
+            sb.input('input[name="code"]', code)
+        sb.sleep(2)
+        # 输入 6 位 TOTP 后页面可能自动提交；已离开 2FA 页就不再点按钮
+        if "/login/2fa" in sb.get_current_url():
+            try:
+                sb.click('button[type="submit"]', timeout=3)
+            except Exception:
+                pass
+        sb.sleep(6)
+        sb.wait_for_ready_state_complete()
+        url = sb.get_current_url()
+        print(f"📝 两步验证后URL: {url}")
+        ok = "/login/2fa" not in url and "/login" not in url and "error=" not in url
+        if ok and used_file:
+            try:
+                with open(used_file, "a", encoding="utf-8") as f:
+                    f.write(code.strip().lower() + "\n")
+            except Exception:
+                pass
+        return ok
+    except Exception as e:
+        print(f"⚠️ 两步验证提交异常: {type(e).__name__}: {e}")
+        return False
 
 # Cookie 缓存：Actions 里由 actions/cache 在多次运行之间保留 cookies/ 目录
 COOKIE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "cookies", "state.json")
@@ -103,33 +208,44 @@ def send_telegram_message(message: str):
         print("⚠️ Telegram 未配置，跳过通知")
         return
     url = f"https://api.telegram.org/bot{TG_BOT_TOKEN}/sendMessage"
-    for attempt in range(2):
-        try:
-            r = requests.post(
-                url,
-                json={"chat_id": TG_CHAT_ID, "text": message, "disable_web_page_preview": True},
-                timeout=15,
-            )
-            if r.ok and r.json().get("ok"):
-                print("✅ Telegram 通知已发送")
-                return
-            print(f"⚠️ Telegram 返回异常({r.status_code}): {r.text[:150]}")
-        except Exception as e:
-            print(f"❌ Telegram 发送失败: {e}")
-        time.sleep(2)
+    # 有代理先走代理，再用直连兜底（本地网络环境不同，两条路更稳）
+    _px = os.environ.get("HTTPS_PROXY") or os.environ.get("https_proxy") or ""
+    routes = []
+    if _px:
+        routes.append((f"代理 {_px}", {"https": _px, "http": _px}))
+    routes.append(("直连", None))
+    for label, proxies in routes:
+        for attempt in range(2):
+            try:
+                r = requests.post(
+                    url,
+                    json={"chat_id": TG_CHAT_ID, "text": message, "disable_web_page_preview": True},
+                    timeout=20,
+                    proxies=proxies,
+                )
+                if r.ok and r.json().get("ok"):
+                    print(f"✅ Telegram 通知已发送（{label}）")
+                    return
+                print(f"⚠️ Telegram 返回异常({r.status_code}, {label}): {r.text[:150]}")
+                break
+            except Exception as e:
+                print(f"❌ Telegram 发送失败({label}): {type(e).__name__}: {str(e)[:120]}")
+                time.sleep(1)
 
 # 通知格式
 def format_notification(status: str, extra: str = "", error: str = "", expiry_date: str = "") -> str:
     local_time = time.gmtime(time.time() + 8 * 3600)
     now = time.strftime("%Y-%m-%d %H:%M:%S", local_time)
-    if '@' in EMAIL:
+    if not EMAIL:
+        masked_email = "Cookie 会话"
+    elif '@' in EMAIL:
         name, domain = EMAIL.split('@', 1)
         if len(name) > 4:
             masked_email = f"{name[:2]}****{name[-2:]}@{domain}"
         else:
             masked_email = f"{name}@{domain}"
     else:
-        masked_email = EMAIL[:2] + '****' 
+        masked_email = EMAIL[:2] + '****'
     
     lines = [
         "🇫🇮 Bot-hosting 续期通知",
@@ -281,6 +397,32 @@ def _windows_mouse_click(x: int, y: int):
     except Exception:
         pass
 
+def _cdp_click_at(sb, x: float, y: float) -> bool:
+    """用 CDP 在页面视口坐标点击，不依赖系统鼠标和窗口前台（锁屏时也能用）。"""
+    try:
+        try:
+            if hasattr(sb, "cdp") and hasattr(sb.cdp, "bring_active_window_to_front"):
+                sb.cdp.bring_active_window_to_front()
+        except Exception:
+            pass
+        sb.driver.execute_cdp_cmd("Input.dispatchMouseEvent", {
+            "type": "mouseMoved", "x": float(x), "y": float(y), "button": "none"
+        })
+        time.sleep(0.05)
+        sb.driver.execute_cdp_cmd("Input.dispatchMouseEvent", {
+            "type": "mousePressed", "x": float(x), "y": float(y),
+            "button": "left", "clickCount": 1
+        })
+        time.sleep(0.05)
+        sb.driver.execute_cdp_cmd("Input.dispatchMouseEvent", {
+            "type": "mouseReleased", "x": float(x), "y": float(y),
+            "button": "left", "clickCount": 1
+        })
+        return True
+    except Exception as e:
+        print(f"⚠️ CDP 点击失败: {type(e).__name__}: {e}")
+        return False
+
 def _xdotool_click(x: int, y: int):
     if os.name == "nt":
         _windows_mouse_click(x, y)
@@ -329,6 +471,25 @@ def _click_turnstile(sb, locate_timeout=10) -> bool:
         return False
 
 def click_turnstile(sb) -> bool:
+    # 1) 优先用 CDP Input.dispatchMouseEvent：不依赖系统鼠标，锁屏/窗口被遮挡时也能点
+    coords = js(sb, TS_COORDS_JS, None)
+    if coords:
+        try:
+            if _cdp_click_at(sb, coords["cx"], coords["cy"]):
+                print(f"🖱️ CDP 点击 Turnstile ({coords['cx']},{coords['cy']})")
+                time.sleep(3)
+                return True
+        except Exception as e:
+            print(f"⚠️ CDP 坐标点击异常: {e}")
+    # 2) SeleniumBase 自带的 CDP captcha 点击
+    try:
+        if hasattr(sb, "cdp") and hasattr(sb.cdp, "click_captcha"):
+            print("🖱️ 兜底调用 sb.cdp.click_captcha ...")
+            sb.cdp.click_captcha()
+            return True
+    except Exception as e:
+        print(f"⚠️ click_captcha 出错: {e}")
+    # 3) 最后才用系统级鼠标（锁屏下可能失效）
     if _click_turnstile(sb):
         return True
     coords = js(sb, TS_COORDS_JS)
@@ -340,14 +501,6 @@ def click_turnstile(sb) -> bool:
                 return True
         except Exception as e:
             print(f"⚠️ 坐标点击失败: {e}")
-    try:
-        if hasattr(sb, "cdp") and hasattr(sb.cdp, "click_captcha"):
-            print("🖱️ 兜底调用cdp点击 ...")
-            sb.cdp.click_captcha()
-            return True
-        print("⚠️ 当前 SeleniumBase 版本无 sb.cdp.click_captcha")
-    except Exception as e:
-        print(f"⚠️ click_captcha 出错: {e}")
     return False
 
 def solve_turnstile(sb, timeout=90, tag="Turnstile", first_wait=8) -> bool:
@@ -448,6 +601,18 @@ def main():
     HEADLESS = os.environ.get("HEADLESS", "false").lower() == "true" 
 
     sb_kwargs = {"uc": True, "headless": HEADLESS, "locale_code": "en-US"}
+    # 锁屏/窗口被遮挡时尽量不让 Chrome 节流渲染与定时器
+    sb_kwargs["chromium_arg"] = ",".join([
+        "--disable-background-timer-throttling",
+        "--disable-backgrounding-occluded-windows",
+        "--disable-renderer-backgrounding",
+        "--disable-features=CalculateNativeWinOcclusion",
+    ])
+    # 本地 Windows 运行支持：指定便携版 Chrome 与固定用户目录
+    if os.environ.get("CHROME_BINARY"):
+        sb_kwargs["binary_location"] = os.environ["CHROME_BINARY"]
+    if os.environ.get("USER_DATA_DIR"):
+        sb_kwargs["user_data_dir"] = os.environ["USER_DATA_DIR"]
 
     if IS_PROXY:
         print(f"🔗 挂载代理: {PROXY_SERVER}")
@@ -465,7 +630,8 @@ def main():
         login_ok = False
 
         # 账号密码登录（密码不过期，唯一登录方式；整段兜异常，失败只标记 login_ok=False 走统一失败通知）
-        if EMAIL and PASSWORD:
+        # 本地运行：只要存在 Cookie 缓存也进入，先试 Cookie 复用
+        if os.path.exists(COOKIE_FILE) or (EMAIL and PASSWORD):
             print("🚀 启动浏览器...")
             try:
                 # 1) 先尝试复用历史 Cookie：命中就完全跳过登录与 Turnstile
@@ -482,6 +648,9 @@ def main():
 
                 # 2) Cookie 不存在或已失效，走完整账号密码登录（会消耗一次 Turnstile）
                 if not login_ok:
+                    if not (EMAIL and PASSWORD):
+                        print("⚠️ 历史 Cookie 已失效，且未配置 EMAIL/PASSWORD，无法完成完整登录")
+                if not login_ok and (EMAIL and PASSWORD):
                     print(f"🌐 访问 {BASE_URL}/login")
                     sb.open(f"{BASE_URL}/login")
                     sb.wait_for_ready_state_complete()
@@ -511,6 +680,13 @@ def main():
                     print("🖱️ 提交登录按钮")
                     sb.sleep(6)  # 等待页面加载
                     sb.wait_for_ready_state_complete()
+                    after_login_url = sb.get_current_url()
+                    print(f"📝 登录后URL: {after_login_url}")
+                    if "/login/2fa" in after_login_url:
+                        if handle_two_factor(sb):
+                            print("✅ 两步验证通过")
+                        else:
+                            print(f"❌ 两步验证未完成，当前URL: {sb.get_current_url()}")
                     sb.open(f"{BASE_URL}/dash/billings")
                     sb.wait_for_ready_state_complete()
                     sb.sleep(3)
